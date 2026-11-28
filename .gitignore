@@ -1,0 +1,8 @@
+# Local ESP32 secrets (never commit)
+firmware/FYPREAL/secrets.h
+**/secrets.h
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
