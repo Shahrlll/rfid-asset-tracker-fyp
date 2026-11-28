@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RFID Blockchain Asset Tracker — Live Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --purple: #a855f7;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 24px;
+      line-height: 1.5;
+    }
+    .container { max-width: 1120px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      margin-bottom: 24px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 { font-size: 1.5rem; font-weight: 700; }
+    .subtitle { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+    .subtitle a { color: var(--accent); text-decoration: none; }
+    .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    button {
+      background: var(--accent);
+      color: #0f172a;
+      border: none;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { opacity: 0.9; }
+    button.secondary {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .status-pill {
+      font-size: 0.85rem;
+      color: var(--muted);
+      background: var(--card);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 999px;
+    }
+    .banner {
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid var(--red);
+      color: #fecaca;
+      padding: 12px 16px;
+      border-radius: 10px;
+      margin-bottom: 20px;
+      display: none;
+    }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .kpi {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+    }
+    .kpi-label { color: var(--muted); font-size: 0.85rem; }
+    .kpi-value { font-size: 1.9rem; font-weight: 700; margin-top: 6px; }
+    .section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 24px;
+    }
+    .section-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .section h2 { font-size: 1.1rem; }
+    input[type="text"] {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 7px 12px;
+      border-radius: 8px;
+      width: 240px;
+    }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+    th, td {
+      text-align: left;
+      padding: 12px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 0.82rem; text-transform: uppercase; }
+    tr:last-child td { border-bottom: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }
+    .sub-uid { color: var(--muted); font-size: 0.8rem; display: block; }
+    .badge {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
+    .b-avail { background: rgba(34, 197, 94, 0.15); color: #4ade80; }
+    .b-out   { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .b-reg   { background: rgba(56, 189, 248, 0.15); color: #38bdf8; }
+    .b-user  { background: rgba(168, 85, 247, 0.18); color: #c084fc; }
+    .tx-link { color: var(--accent); text-decoration: none; }
+    .tx-link:hover { text-decoration: underline; }
+    .empty { text-align: center; color: var(--muted); padding: 28px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>RFID Blockchain Asset Tracker</h1>
+        <div class="subtitle">
+          Sepolia Testnet &bull; Contract:
+          <a id="contractLink" href="#" target="_blank" rel="noopener">Not configured</a>
+        </div>
+      </div>
+      <div class="controls">
+        <span id="statusText" class="status-pill">Idle</span>
+        <button id="autoBtn" class="secondary" onclick="toggleAutoRefresh()">Auto-Refresh: ON (15s)</button>
+        <button onclick="loadDashboard()">Refresh Now</button><button class="secondary" onclick="exportBenchmarkCSV()">Export Gas CSV</button>
+      </div>
+    </header>
+
+    <div id="errorBanner" class="banner"></div>
+
+    <div class="kpis">
+      <div class="kpi">
+        <div class="kpi-label">Registered Assets</div>
+        <div id="kpiTotal" class="kpi-value">0</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Available</div>
+        <div id="kpiAvail" class="kpi-value" style="color: var(--green);">0</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Checked Out</div>
+        <div id="kpiOut" class="kpi-value" style="color: var(--amber);">0</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Registered Users</div>
+        <div id="kpiUsers" class="kpi-value" style="color: var(--purple);">0</div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">
+        <h2>Live Asset Inventory</h2>
+        <input type="text" id="searchInput" placeholder="Filter by name, UID, or user..." oninput="renderAssets()" />
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Asset / Tag UID</th>
+              <th>Status</th>
+              <th>Current Holder</th>
+              <th>Last Updated</th>
+            </tr>
+          </thead>
+          <tbody id="assetTableBody">
+            <tr><td colspan="4" class="empty">Loading blockchain state...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">
+        <h2>Immutable On-Chain Audit Trail</h2>
+        <span id="eventCount" style="color: var(--muted); font-size: 0.85rem;">0 events</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Event</th>
+              <th>Details</th>
+              <th>Timestamp</th>
+              <th>Proof</th>
+            </tr>
+          </thead>
+          <tbody id="auditTableBody">
+            <tr><td colspan="4" class="empty">Loading event logs...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ===================== 1. CONFIGURE YOUR PROJECT HERE =====================
+    const CONTRACT_ADDRESS = "0xdA8EaBeAb97f5d7e5faf9A29194Cc1ffdd3C20eA"; // Paste from FYPREAL.ino / Remix
+    const DEPLOY_BLOCK     = 12230698; // Put your Etherscan creation block number (0 = scan last 40,000 blocks)
+    const RPC_URL          = "https://ethereum-sepolia-rpc.publicnode.com";
+
+    // Optional friendly names for your demo (must match uppercase spaced UIDs)
+    const ASSET_NAMES = {
+      "C4 8C 50 00": "Digital Oscilloscope #01",
+      "8D 39 45 03": "STM32 Dev Kit #02"
+    };
+
+    const USER_NAMES = {
+      "AA BB CC DD": "Student A (Matrix Card)",
+      "11 22 33 44": "Student B (Matrix Card)"
+    };
+    // ==========================================================================
+
+    const ABI = [
+      "event AssetRegistered(string uid, uint256 timestamp)",
+      "event UserRegistered(string userUid, uint256 timestamp)",
+      "event AssetCheckedOut(string uid, string userUid, uint256 timestamp)",
+      "event AssetCheckedIn(string uid, string userUid, uint256 timestamp)",
+      "function assets(string) view returns (bool isRegistered, bool isCheckedOut, uint64 timestamp, string currentUserUid)",
+      "function registeredUsers(string) view returns (bool)"
+    ];
+
+    let cachedAssets = [];
+    let lastEvents = [];
+    let autoRefresh = true;
+    let refreshTimer = null;
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function formatTime(unixSec) {
+      if (!unixSec || Number(unixSec) === 0) return "—";
+      return new Date(Number(unixSec) * 1000).toLocaleString("en-MY", {
+        dateStyle: "medium",
+        timeStyle: "medium"
+      });
+    }
+
+    function assetLabel(uid) {
+      return ASSET_NAMES[uid] ? `${escapeHtml(ASSET_NAMES[uid])}<span class="sub-uid mono">${escapeHtml(uid)}</span>`
+                              : `<span class="mono">${escapeHtml(uid)}</span>`;
+    }
+
+    function userLabel(uid) {
+      if (!uid) return "—";
+      return USER_NAMES[uid] ? `${escapeHtml(USER_NAMES[uid])}<span class="sub-uid mono">${escapeHtml(uid)}</span>`
+                             : `<span class="mono">${escapeHtml(uid)}</span>`;
+    }
+
+    function showError(msg) {
+      const el = document.getElementById("errorBanner");
+      if (!msg) {
+        el.style.display = "none";
+        return;
+      }
+      el.textContent = msg;
+      el.style.display = "block";
+    }
+
+    function toggleAutoRefresh() {
+      autoRefresh = !autoRefresh;
+      document.getElementById("autoBtn").textContent = autoRefresh ? "Auto-Refresh: ON (15s)" : "Auto-Refresh: OFF";
+      if (autoRefresh) {
+        startTimer();
+      } else {
+        clearInterval(refreshTimer);
+      }
+    }
+
+    function startTimer() {
+      clearInterval(refreshTimer);
+      refreshTimer = setInterval(() => {
+        if (autoRefresh) loadDashboard();
+      }, 15000);
+    }
+
+    function renderAssets() {
+      const query = document.getElementById("searchInput").value.trim().toLowerCase();
+      const tbody = document.getElementById("assetTableBody");
+
+      const filtered = cachedAssets.filter(a => {
+        const name = (ASSET_NAMES[a.uid] || "").toLowerCase();
+        const holder = (USER_NAMES[a.currentUserUid] || "").toLowerCase();
+        return a.uid.toLowerCase().includes(query) ||
+               name.includes(query) ||
+               a.currentUserUid.toLowerCase().includes(query) ||
+               holder.includes(query);
+      });
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="4" class="empty">No registered assets found.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(a => `
+        <tr>
+          <td>${assetLabel(a.uid)}</td>
+          <td>${a.isCheckedOut
+            ? '<span class="badge b-out">Checked Out</span>'
+            : '<span class="badge b-avail">Available</span>'}</td>
+          <td>${userLabel(a.currentUserUid)}</td>
+          <td>${formatTime(a.timestamp)}</td>
+        </tr>
+      `).join("");
+    }
+
+    function renderAudit(events) {
+      const tbody = document.getElementById("auditTableBody");
+      document.getElementById("eventCount").textContent = `${events.length} events`;
+
+      if (events.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="4" class="empty">No on-chain transactions recorded yet.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = events.map(ev => {
+        let badge = "";
+        let detail = "";
+        if (ev.name === "AssetRegistered") {
+          badge = '<span class="badge b-reg">Asset Registered</span>';
+          detail = `Asset: <strong>${escapeHtml(ASSET_NAMES[ev.uid] || ev.uid)}</strong> <span class="mono">(${escapeHtml(ev.uid)})</span>`;
+        } else if (ev.name === "UserRegistered") {
+          badge = '<span class="badge b-user">User Registered</span>';
+          detail = `User: <strong>${escapeHtml(USER_NAMES[ev.userUid] || ev.userUid)}</strong> <span class="mono">(${escapeHtml(ev.userUid)})</span>`;
+        } else if (ev.name === "AssetCheckedOut") {
+          badge = '<span class="badge b-out">Checked Out</span>';
+          detail = `Asset <strong>${escapeHtml(ASSET_NAMES[ev.uid] || ev.uid)}</strong> borrowed by <strong>${escapeHtml(USER_NAMES[ev.userUid] || ev.userUid)}</strong>`;
+        } else if (ev.name === "AssetCheckedIn") {
+          badge = '<span class="badge b-avail">Checked In</span>';
+          detail = `Asset <strong>${escapeHtml(ASSET_NAMES[ev.uid] || ev.uid)}</strong> returned by <strong>${escapeHtml(USER_NAMES[ev.userUid] || ev.userUid)}</strong>`;
+        }
+
+        const shortTx = `${ev.txHash.slice(0, 10)}...${ev.txHash.slice(-6)}`;
+        return `
+          <tr>
+            <td>${badge}</td>
+            <td>${detail}</td>
+            <td>${formatTime(ev.timestamp)}</td>
+            <td class="mono">
+              <a class="tx-link" href="https://sepolia.etherscan.io/tx/${ev.txHash}" target="_blank" rel="noopener">${shortTx}</a>
+            </td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    async function loadDashboard() {
+      const statusEl = document.getElementById("statusText");
+      const linkEl = document.getElementById("contractLink");
+
+      if (!ethers.isAddress(CONTRACT_ADDRESS)) {
+        showError("Open index.html in a text editor and replace CONTRACT_ADDRESS with your latest deployed AssetTracker address.");
+        statusEl.textContent = "Config Needed";
+        return;
+      }
+
+      linkEl.textContent = CONTRACT_ADDRESS;
+      linkEl.href = `https://sepolia.etherscan.io/address/${CONTRACT_ADDRESS}`;
+      showError("");
+      statusEl.textContent = "Syncing Sepolia...";
+
+      try {
+        const provider = new ethers.JsonRpcProvider(RPC_URL);
+        const contract = new ethers.Contract(CONTRACT_ADDRESS, ABI, provider);
+
+        const latestBlock = await provider.getBlockNumber();
+        const startBlock = DEPLOY_BLOCK > 0 ? DEPLOY_BLOCK : Math.max(0, latestBlock - 40000);
+        const CHUNK_SIZE = 40000;
+
+        // Fetch all contract logs in safe chunks to stay within PublicNode RPC limits
+        const rawLogs = [];
+        for (let from = startBlock; from <= latestBlock; from += CHUNK_SIZE) {
+          const to = Math.min(from + CHUNK_SIZE - 1, latestBlock);
+          const chunk = await provider.getLogs({
+            address: CONTRACT_ADDRESS,
+            fromBlock: from,
+            toBlock: to
+          });
+          rawLogs.push(...chunk);
+        }
+
+        const assetUids = new Set();
+        const userUids = new Set();
+        const parsedEvents = [];
+
+        for (const log of rawLogs) {
+          try {
+            const parsed = contract.interface.parseLog({ topics: log.topics, data: log.data });
+            if (!parsed) continue;
+
+            const item = {
+              name: parsed.name,
+              blockNumber: log.blockNumber,
+              logIndex: log.index,
+              txHash: log.transactionHash,
+              timestamp: parsed.args.timestamp
+            };
+
+            if (parsed.name === "AssetRegistered") {
+              item.uid = parsed.args.uid;
+              assetUids.add(item.uid);
+            } else if (parsed.name === "UserRegistered") {
+              item.userUid = parsed.args.userUid;
+              userUids.add(item.userUid);
+            } else if (parsed.name === "AssetCheckedOut" || parsed.name === "AssetCheckedIn") {
+              item.uid = parsed.args.uid;
+              item.userUid = parsed.args.userUid;
+              assetUids.add(item.uid);
+            }
+            parsedEvents.push(item);
+          } catch (_) {
+            // Skip unrelated logs
+          }
+        }
+
+        // Fetch live on-chain struct state for every registered asset
+        const assetStates = await Promise.all(
+             Array.from(assetUids).map(async (uid) => {
+            const data = await contract.assets(uid);
+            return {
+                uid: uid,
+                isCheckedOut: data.isCheckedOut,
+                currentUserUid: data.isCheckedOut ? data.currentUserUid : "",
+                timestamp: data.timestamp,
+                isRegistered: data.isRegistered
+                };
+            })
+        );
+
+        cachedAssets = assetStates.filter(a => a.isRegistered);
+
+        // Update KPIs
+        const outCount = cachedAssets.filter(a => a.isCheckedOut).length;
+        document.getElementById("kpiTotal").textContent = cachedAssets.length;
+        document.getElementById("kpiOut").textContent = outCount;
+        document.getElementById("kpiAvail").textContent = cachedAssets.length - outCount;
+        document.getElementById("kpiUsers").textContent = userUids.size;
+
+        // Sort audit log newest first
+        parsedEvents.sort((a, b) => (b.blockNumber - a.blockNumber) || (b.logIndex - a.logIndex));
+
+        renderAssets();
+        lastEvents = parsedEvents;
+        renderAudit(parsedEvents);
+
+        const nowStr = new Date().toLocaleTimeString("en-MY");
+        statusEl.textContent = `Synced at ${nowStr}`;
+      } catch (err) {
+        console.error(err);
+        showError("Failed to fetch from Sepolia RPC: " + (err.message || err));
+        statusEl.textContent = "RPC Error";
+      }
+    }
+async function exportBenchmarkCSV() {
+  if (!lastEvents.length) {
+    alert("Wait for the dashboard to sync events first.");
+    return;
+  }
+  const statusEl = document.getElementById("statusText");
+  statusEl.textContent = "Fetching gas receipts...";
+
+  try {
+    const provider = new ethers.JsonRpcProvider(RPC_URL);
+    const rows = [
+      ["Event", "Asset_UID", "User_UID", "Block", "Timestamp_MYT", "Status", "Gas_Used", "Gas_Price_Gwei", "Fee_ETH", "Tx_Hash"]
+    ];
+
+    const receipts = await Promise.all(
+      lastEvents.map(ev => provider.getTransactionReceipt(ev.txHash))
+    );
+
+    lastEvents.forEach((ev, idx) => {
+      const r = receipts[idx];
+      const gasUsed = r ? r.gasUsed : 0n;
+      const gasPrice = r && r.gasPrice ? r.gasPrice : 0n;
+      const feeWei = r && r.fee ? r.fee : (gasUsed * gasPrice);
+      rows.push([
+        ev.name,
+        ev.uid || "",
+        ev.userUid || "",
+        ev.blockNumber,
+        `"${formatTime(ev.timestamp)}"`,
+        r && r.status === 1 ? "Success" : "Reverted",
+        gasUsed.toString(),
+        ethers.formatUnits(gasPrice, "gwei"),
+        ethers.formatEther(feeWei),
+        ev.txHash
+      ]);
+    });
+
+    const csvContent = rows.map(r => r.join(",")).join("\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "fyp_sepolia_gas_benchmarks.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+    statusEl.textContent = "CSV Exported!";
+  } catch (err) {
+    showError("CSV export failed: " + (err.message || err));
+    statusEl.textContent = "Export Error";
+  }
+}
+    loadDashboard();
+    startTimer();
+  </script>
+</body>
+</html>
