@@ -328,14 +328,17 @@
     // 1. PROJECT CONFIGURATION
     // ==========================================
     const CONFIG = {
-      contractAddress: "0xdA8EaBeAb97f5d7e5faf9A29194Cc1ffdd3C20eA", // Copy from your current index.html / secrets.h
-      deployBlock: 12230698,                               // Covers AssetTrackerV2 deployment onward
-      rpcUrl: "https://ethereum-sepolia-rpc.publicnode.com",
+      contractAddress: "0xdA8EaBeAb97f5d7e5faf9A29194Cc1ffdd3C20eA",
+      deployBlock: 12230698,
+      rpcUrls: [
+        "https://sepolia.gateway.tenderly.co",
+        "https://rpc.sepolia.ethpandaops.io"
+      ],
       explorerBaseUrl: "https://sepolia.etherscan.io",
-      logChunkSize: 40000,
+      logChunkSize: 10000,
       refreshIntervalMs: 15000,
       locale: "en-MY"
-    };
+ };
 
     // Friendly UI labels mapped to uppercase spaced RFID UIDs
     const ASSET_NAMES = {
@@ -360,7 +363,10 @@
     // ==========================================
     // 2. RUNTIME STATE
     // ==========================================
-    const provider = new ethers.JsonRpcProvider(CONFIG.rpcUrl);
+    const SEPOLIA_NETWORK = ethers.Network.from(11155111);
+    let provider = new ethers.JsonRpcProvider(CONFIG.rpcUrls[0], SEPOLIA_NETWORK, {
+      staticNetwork: SEPOLIA_NETWORK
+    });
     let cachedAssets = [];
     let lastEvents = [];
     let autoRefresh = true;
@@ -528,23 +534,47 @@
       statusEl.textContent = "Syncing Sepolia...";
 
       try {
-        const contract = new ethers.Contract(CONFIG.contractAddress, CONTRACT_ABI, provider);
-        const latestBlock = await provider.getBlockNumber();
-        const startBlock = CONFIG.deployBlock > 0
-          ? CONFIG.deployBlock
-          : Math.max(0, latestBlock - CONFIG.logChunkSize);
+     let activeProvider = null;
+     let contract = null;
+     let rawLogs = [];
+     let lastErr = null;
 
-        // Query event logs in chunks to remain within PublicNode RPC block-range limits
-        const rawLogs = [];
-        for (let from = startBlock; from <= latestBlock; from += CONFIG.logChunkSize) {
-          const to = Math.min(from + CONFIG.logChunkSize - 1, latestBlock);
-          const chunk = await provider.getLogs({
-            address: CONFIG.contractAddress,
-            fromBlock: from,
-            toBlock: to
-          });
-          rawLogs.push(...chunk);
-        }
+     for (const url of CONFIG.rpcUrls) {
+       try {
+         const candidate = new ethers.JsonRpcProvider(url, SEPOLIA_NETWORK, {
+           staticNetwork: SEPOLIA_NETWORK
+         });
+         const latestBlock = await candidate.getBlockNumber();
+         const startBlock = CONFIG.deployBlock > 0
+           ? CONFIG.deployBlock
+           : Math.max(0, latestBlock - CONFIG.logChunkSize);
+
+         const logs = [];
+         for (let from = startBlock; from <= latestBlock; from += CONFIG.logChunkSize) {
+           const to = Math.min(from + CONFIG.logChunkSize - 1, latestBlock);
+           const chunk = await candidate.getLogs({
+             address: CONFIG.contractAddress,
+             fromBlock: from,
+             toBlock: to
+           });
+           logs.push(...chunk);
+         }
+
+         activeProvider = candidate;
+         contract = new ethers.Contract(CONFIG.contractAddress, CONTRACT_ABI, activeProvider);
+         rawLogs = logs;
+         break;
+       } catch (rpcErr) {
+         console.warn(`RPC failed (${url}):`, rpcErr.message || rpcErr);
+         lastErr = rpcErr;
+       }
+     }
+
+     if (!activeProvider) {
+       throw lastErr || new Error("All Sepolia archive RPC endpoints failed.");
+     }
+
+     provider = activeProvider;
 
         const assetUids = new Set();
         const userUids = new Set();
