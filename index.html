@@ -109,6 +109,7 @@
       border-radius: 10px;
       margin-bottom: 20px;
       display: none;
+      word-break: break-word;
     }
 
     .kpis {
@@ -246,9 +247,10 @@
       </div>
       <div class="controls">
         <span id="statusText" class="status-pill">Idle</span>
-        <button id="autoBtn" class="secondary" onclick="toggleAutoRefresh()">Auto-Refresh: ON (15s)</button>
+        <button id="autoBtn" class="secondary" onclick="toggleAutoRefresh()">Auto-Refresh: ON (20s)</button>
         <button class="secondary" onclick="exportBenchmarkCSV()">Export Gas CSV</button>
-        <button onclick="loadDashboard()">Refresh Now</button>
+        <button class="secondary" onclick="loadDashboard(true)">Full Resync</button>
+        <button onclick="loadDashboard(false)">Refresh Now</button>
       </div>
     </header>
 
@@ -330,19 +332,28 @@
     const CONFIG = {
       contractAddress: "0xdA8EaBeAb97f5d7e5faf9A29194Cc1ffdd3C20eA",
       deployBlock: 12230698,
-      rpcUrls: [
-        "https://sepolia.gateway.tenderly.co",
-        "https://rpc.sepolia.ethpandaops.io"
+      rpcs: [
+        { name: "Tenderly",    url: "https://sepolia.gateway.tenderly.co",         chunkSize: 95000 },
+        { name: "ethPandaOps", url: "https://rpc.sepolia.ethpandaops.io",          chunkSize: 9500  },
+        { name: "PublicNode",  url: "https://ethereum-sepolia-rpc.publicnode.com", chunkSize: 9500  }
       ],
       explorerBaseUrl: "https://sepolia.etherscan.io",
-      logChunkSize: 10000,
-      refreshIntervalMs: 15000,
+      rpcTimeoutMs: 12000,
+      refreshIntervalMs: 20000,
       locale: "en-MY"
- };
+    };
 
-    // Friendly UI labels mapped to uppercase spaced RFID UIDs
+    // Add friendly labels for any newly registered tags here (unknown tags still display by UID)
     const ASSET_NAMES = {
-      "5B F8 8A 8E": "STM32-F303RE #1"
+      "5B F8 8A 8E": "MULTIMETER #01",
+      "53 92 DE FD 93 00 01": "STM32-F303RE #01",
+      "53 F4 FA FB 93 00 01": "STM32-F303RE #02",
+      "53 10 F2 FB 93 00 01": "B-L475E_IOT01A #01",
+      "53 DA EA FB 93 00 01": "B-L475E_IOT01A #02",
+      "53 F5 DD FB 93 00 01": "ESP32 #01",
+      "53 99 E3 FB 93 00 01": "ESP32 #02",
+      "53 70 EC FB 93 00 01": "ARDUINO UNO #01",
+      "53 51 F9 FB 93 00 01": "ARDUINO UNO #02"
     };
 
     const USER_NAMES = {
@@ -350,7 +361,6 @@
       "27 0E 15 D8": "User B (Matrix Card)"
     };
 
-    // AssetTrackerV2 minimal read-only ABI
     const CONTRACT_ABI = [
       "event AssetRegistered(string uid, uint256 timestamp)",
       "event UserRegistered(string userUid, uint256 timestamp)",
@@ -361,17 +371,67 @@
     ];
 
     // ==========================================
-    // 2. RUNTIME STATE
+    // 2. RUNTIME STATE & CACHE
     // ==========================================
     const SEPOLIA_NETWORK = ethers.Network.from(11155111);
-    let provider = new ethers.JsonRpcProvider(CONFIG.rpcUrls[0], SEPOLIA_NETWORK, {
-      staticNetwork: SEPOLIA_NETWORK
-    });
+    const CONTRACT_IFACE = new ethers.Interface(CONTRACT_ABI);
+    const CACHE_KEY = `rfid_tracker_v2_${CONFIG.contractAddress.toLowerCase()}`;
+
+    let provider = null;
     let cachedAssets = [];
-    let lastEvents = [];
+    let allEvents = [];
+    let lastSyncedBlock = 0;
     let autoRefresh = true;
     let isSyncing = false;
     let refreshTimer = null;
+
+    function sleep(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    function withTimeout(promise, ms, label) {
+      let timerId;
+      const timeout = new Promise((_, reject) => {
+        timerId = setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms);
+      });
+      return Promise.race([promise, timeout]).finally(() => clearTimeout(timerId));
+    }
+
+    function createFastProvider(url) {
+      const req = new ethers.FetchRequest(url);
+      req.timeout = CONFIG.rpcTimeoutMs;
+      // Disable silent infinite 429 retry loops so failover triggers immediately
+      req.retryFunc = async () => false;
+      return new ethers.JsonRpcProvider(req, SEPOLIA_NETWORK, {
+        staticNetwork: SEPOLIA_NETWORK
+      });
+    }
+
+    function loadCache() {
+      try {
+        const raw = localStorage.getItem(CACHE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed.deployBlock !== CONFIG.deployBlock) return;
+        allEvents = Array.isArray(parsed.events) ? parsed.events : [];
+        lastSyncedBlock = Number(parsed.lastSyncedBlock) || 0;
+      } catch (_) {
+        allEvents = [];
+        lastSyncedBlock = 0;
+      }
+    }
+
+    function saveCache() {
+      try {
+        localStorage.setItem(CACHE_KEY, JSON.stringify({
+          deployBlock: CONFIG.deployBlock,
+          lastSyncedBlock,
+          events: allEvents
+        }));
+      } catch (_) {
+        // Ignore storage quota errors in private browsing
+      }
+    }
 
     // ==========================================
     // 3. FORMATTING & UI HELPERS
@@ -428,7 +488,7 @@
     function startTimer() {
       clearInterval(refreshTimer);
       refreshTimer = setInterval(() => {
-        if (autoRefresh) loadDashboard();
+        if (autoRefresh) loadDashboard(false);
       }, CONFIG.refreshIntervalMs);
     }
 
@@ -512,120 +572,220 @@
         .join("");
     }
 
+    function parseRawLogs(rawLogs) {
+      const parsedItems = [];
+      for (const log of rawLogs) {
+        try {
+          const parsed = CONTRACT_IFACE.parseLog({ topics: log.topics, data: log.data });
+          if (!parsed) continue;
+
+          const item = {
+            name: parsed.name,
+            blockNumber: Number(log.blockNumber),
+            logIndex: Number(log.index),
+            txHash: log.transactionHash,
+            timestamp: Number(parsed.args.timestamp)
+          };
+
+          if (parsed.name === "AssetRegistered") {
+            item.uid = parsed.args.uid;
+          } else if (parsed.name === "UserRegistered") {
+            item.userUid = parsed.args.userUid;
+          } else if (parsed.name === "AssetCheckedOut" || parsed.name === "AssetCheckedIn") {
+            item.uid = parsed.args.uid;
+            item.userUid = parsed.args.userUid;
+          }
+
+          parsedItems.push(item);
+        } catch (_) {
+          // Ignore non-matching logs
+        }
+      }
+      return parsedItems;
+    }
+
+    function mergeEvents(existing, incoming) {
+      const byKey = new Map();
+      for (const ev of existing) {
+        byKey.set(`${ev.txHash}:${ev.logIndex}`, ev);
+      }
+      for (const ev of incoming) {
+        byKey.set(`${ev.txHash}:${ev.logIndex}`, ev);
+      }
+      return Array.from(byKey.values()).sort(
+        (a, b) => (b.blockNumber - a.blockNumber) || (b.logIndex - a.logIndex)
+      );
+    }
+
     // ==========================================
-    // 5. BLOCKCHAIN SYNC & CSV BENCHMARK EXPORT
+    // 5. INCREMENTAL BLOCKCHAIN SYNC & CSV EXPORT
     // ==========================================
-    async function loadDashboard() {
+    async function loadDashboard(forceFull = false) {
       if (isSyncing) return;
 
       const statusEl = document.getElementById("statusText");
       const linkEl = document.getElementById("contractLink");
 
       if (!ethers.isAddress(CONFIG.contractAddress)) {
-        showError("Replace CONFIG.contractAddress in index.html with your deployed AssetTrackerV2 address.");
+        showError("Invalid CONFIG.contractAddress in index.html.");
         statusEl.textContent = "Config Needed";
         return;
+      }
+
+      if (forceFull) {
+        allEvents = [];
+        lastSyncedBlock = 0;
+        try { localStorage.removeItem(CACHE_KEY); } catch (_) {}
       }
 
       isSyncing = true;
       linkEl.textContent = CONFIG.contractAddress;
       linkEl.href = `${CONFIG.explorerBaseUrl}/address/${CONFIG.contractAddress}`;
       showError("");
-      statusEl.textContent = "Syncing Sepolia...";
+
+      const startBlock = lastSyncedBlock > 0 ? lastSyncedBlock + 1 : CONFIG.deployBlock;
 
       try {
-     let activeProvider = null;
-     let contract = null;
-     let rawLogs = [];
-     let lastErr = null;
+        let activeProvider = null;
+        let activeRpcName = "";
+        let latestBlock = 0;
+        let newlyFetchedLogs = [];
+        const errors = [];
 
-     for (const url of CONFIG.rpcUrls) {
-       try {
-         const candidate = new ethers.JsonRpcProvider(url, SEPOLIA_NETWORK, {
-           staticNetwork: SEPOLIA_NETWORK
-         });
-         const latestBlock = await candidate.getBlockNumber();
-         const startBlock = CONFIG.deployBlock > 0
-           ? CONFIG.deployBlock
-           : Math.max(0, latestBlock - CONFIG.logChunkSize);
-
-         const logs = [];
-         for (let from = startBlock; from <= latestBlock; from += CONFIG.logChunkSize) {
-           const to = Math.min(from + CONFIG.logChunkSize - 1, latestBlock);
-           const chunk = await candidate.getLogs({
-             address: CONFIG.contractAddress,
-             fromBlock: from,
-             toBlock: to
-           });
-           logs.push(...chunk);
-         }
-
-         activeProvider = candidate;
-         contract = new ethers.Contract(CONFIG.contractAddress, CONTRACT_ABI, activeProvider);
-         rawLogs = logs;
-         break;
-       } catch (rpcErr) {
-         console.warn(`RPC failed (${url}):`, rpcErr.message || rpcErr);
-         lastErr = rpcErr;
-       }
-     }
-
-     if (!activeProvider) {
-       throw lastErr || new Error("All Sepolia archive RPC endpoints failed.");
-     }
-
-     provider = activeProvider;
-
-        const assetUids = new Set();
-        const userUids = new Set();
-        const parsedEvents = [];
-
-        for (const log of rawLogs) {
+        for (const rpc of CONFIG.rpcs) {
           try {
-            const parsed = contract.interface.parseLog({ topics: log.topics, data: log.data });
-            if (!parsed) continue;
+            statusEl.textContent = `Connecting ${rpc.name}...`;
+            const candidate = createFastProvider(rpc.url);
+            const head = await withTimeout(candidate.getBlockNumber(), CONFIG.rpcTimeoutMs, `${rpc.name} getBlockNumber`);
 
-            const item = {
-              name: parsed.name,
-              blockNumber: log.blockNumber,
-              logIndex: log.index,
-              txHash: log.transactionHash,
-              timestamp: parsed.args.timestamp
-            };
+            const fetched = [];
+            if (startBlock <= head) {
+              const totalChunks = Math.ceil((head - startBlock + 1) / rpc.chunkSize);
+              let chunkIdx = 0;
 
-            if (parsed.name === "AssetRegistered") {
-              item.uid = parsed.args.uid;
-              assetUids.add(item.uid);
-            } else if (parsed.name === "UserRegistered") {
-              item.userUid = parsed.args.userUid;
-              userUids.add(item.userUid);
-            } else if (parsed.name === "AssetCheckedOut" || parsed.name === "AssetCheckedIn") {
-              item.uid = parsed.args.uid;
-              item.userUid = parsed.args.userUid;
-              assetUids.add(item.uid);
+              for (let from = startBlock; from <= head; from += rpc.chunkSize) {
+                chunkIdx++;
+                const to = Math.min(from + rpc.chunkSize - 1, head);
+                statusEl.textContent = `Syncing ${rpc.name} (${chunkIdx}/${totalChunks})...`;
+
+                const chunk = await withTimeout(
+                  candidate.getLogs({
+                    address: CONFIG.contractAddress,
+                    fromBlock: from,
+                    toBlock: to
+                  }),
+                  CONFIG.rpcTimeoutMs,
+                  `${rpc.name} getLogs`
+                );
+
+                fetched.push(...chunk);
+                if (chunkIdx < totalChunks) await sleep(250);
+              }
             }
 
-            parsedEvents.push(item);
-          } catch (_) {
-            // Ignore non-matching logs
+            activeProvider = candidate;
+            activeRpcName = rpc.name;
+            latestBlock = head;
+            newlyFetchedLogs = fetched;
+            break;
+          } catch (rpcErr) {
+            const msg = rpcErr.shortMessage || rpcErr.message || String(rpcErr);
+            console.warn(`RPC failed (${rpc.name}):`, msg);
+            errors.push(`${rpc.name}: ${msg}`);
           }
         }
 
-        // Read live V2 struct state; hide retained Slot 1 borrower UID when asset is available
-        const assetStates = await Promise.all(
-          Array.from(assetUids).map(async (uid) => {
-            const data = await contract.assets(uid);
-            return {
-              uid,
-              isCheckedOut: data.isCheckedOut,
-              currentUserUid: data.isCheckedOut ? data.currentUserUid : "",
-              timestamp: data.timestamp,
-              isRegistered: data.isRegistered
-            };
-          })
-        );
+        if (!activeProvider) {
+          throw new Error(`All Sepolia RPC endpoints failed — ${errors.join(" | ")}`);
+        }
 
-        cachedAssets = assetStates.filter((asset) => asset.isRegistered);
+        provider = activeProvider;
+
+        const newParsed = parseRawLogs(newlyFetchedLogs);
+        allEvents = mergeEvents(allEvents, newParsed);
+        lastSyncedBlock = latestBlock;
+        saveCache();
+
+        // Collect all unique asset and user UIDs across the full event history
+        const assetUids = new Set();
+        const userUids = new Set();
+        for (const ev of allEvents) {
+          if (ev.uid) assetUids.add(ev.uid);
+          if (ev.name === "UserRegistered" && ev.userUid) userUids.add(ev.userUid);
+        }
+
+        // Read live V2 state for each registered asset in small batches of 5
+        const contract = new ethers.Contract(CONFIG.contractAddress, CONTRACT_ABI, provider);
+        const uidList = Array.from(assetUids);
+        const assetStates = [];
+
+        for (let i = 0; i < uidList.length; i += 5) {
+          const batch = uidList.slice(i, i + 5);
+          const results = await Promise.all(
+            batch.map(async (uid) => {
+              const data = await withTimeout(contract.assets(uid), CONFIG.rpcTimeoutMs, `assets(${uid})`);
+              return {
+                uid,
+                isCheckedOut: data.isCheckedOut,
+                currentUserUid: data.isCheckedOut ? data.currentUserUid : "",
+                timestamp: Number(data.timestamp),
+                isRegistered: data.isRegistered
+              };
+            })
+          );
+          assetStates.push(...results);
+        }
+
+        // Only query live contract.assets(uid) on initial load, Full Resync, or when new events arrive
+     if (cachedAssets.length === 0 || newParsed.length > 0 || forceFull) {
+       const uidList = Array.from(assetUids);
+       const stateUrls = [
+         "https://ethereum-sepolia-rpc.publicnode.com",
+         "https://rpc.sepolia.ethpandaops.io",
+         "https://sepolia.gateway.tenderly.co"
+       ];
+
+       let assetStates = null;
+       let stateErr = null;
+
+       for (const url of stateUrls) {
+         try {
+           const stateProvider = createFastProvider(url);
+           const contract = new ethers.Contract(CONFIG.contractAddress, CONTRACT_ABI, stateProvider);
+           const fetchedStates = [];
+
+           for (let i = 0; i < uidList.length; i += 2) {
+             const batch = uidList.slice(i, i + 2);
+             const results = await Promise.all(
+               batch.map(async (uid) => {
+                 const data = await withTimeout(contract.assets(uid), CONFIG.rpcTimeoutMs, `assets(${uid})`);
+                 return {
+                   uid,
+                   isCheckedOut: data.isCheckedOut,
+                   currentUserUid: data.isCheckedOut ? data.currentUserUid : "",
+                   timestamp: Number(data.timestamp),
+                   isRegistered: data.isRegistered
+                 };
+               })
+             );
+             fetchedStates.push(...results);
+             if (i + 2 < uidList.length) await sleep(150);
+           }
+
+           assetStates = fetchedStates;
+           break;
+         } catch (err) {
+           console.warn(`State read failed (${url}):`, err.message || err);
+           stateErr = err;
+         }
+       }
+
+       if (!assetStates) {
+         throw stateErr || new Error("Failed to read live asset states from all RPCs.");
+       }
+
+       cachedAssets = assetStates.filter((asset) => asset.isRegistered);
+     }
 
         const outCount = cachedAssets.filter((asset) => asset.isCheckedOut).length;
         document.getElementById("kpiTotal").textContent = cachedAssets.length;
@@ -633,17 +793,14 @@
         document.getElementById("kpiAvail").textContent = cachedAssets.length - outCount;
         document.getElementById("kpiUsers").textContent = userUids.size;
 
-        parsedEvents.sort((a, b) => (b.blockNumber - a.blockNumber) || (b.logIndex - a.logIndex));
-        lastEvents = parsedEvents;
-
         renderAssets();
-        renderAudit(parsedEvents);
+        renderAudit(allEvents);
 
         const nowStr = new Date().toLocaleTimeString(CONFIG.locale);
-        statusEl.textContent = `Synced at ${nowStr}`;
+        statusEl.textContent = `Synced (${activeRpcName}) • ${nowStr}`;
       } catch (err) {
         console.error(err);
-        showError("Failed to fetch from Sepolia RPC: " + (err.message || err));
+        showError("Failed to sync Sepolia: " + (err.message || err));
         statusEl.textContent = "RPC Error";
       } finally {
         isSyncing = false;
@@ -651,42 +808,47 @@
     }
 
     async function exportBenchmarkCSV() {
-      if (!lastEvents.length) {
+      if (!allEvents.length || !provider) {
         alert("Wait for the dashboard to sync events first.");
         return;
       }
 
       const statusEl = document.getElementById("statusText");
-      statusEl.textContent = "Fetching gas receipts...";
+      const rows = [
+        ["Event", "Asset_UID", "User_UID", "Block", "Timestamp_MYT", "Status", "Gas_Used", "Gas_Price_Gwei", "Fee_ETH", "Tx_Hash"]
+      ];
 
       try {
-        const rows = [
-          ["Event", "Asset_UID", "User_UID", "Block", "Timestamp_MYT", "Status", "Gas_Used", "Gas_Price_Gwei", "Fee_ETH", "Tx_Hash"]
-        ];
+        for (let i = 0; i < allEvents.length; i += 3) {
+          const batch = allEvents.slice(i, i + 3);
+          statusEl.textContent = `Exporting receipts ${Math.min(i + 3, allEvents.length)}/${allEvents.length}...`;
 
-        const receipts = await Promise.all(
-          lastEvents.map((ev) => provider.getTransactionReceipt(ev.txHash))
-        );
+          const receipts = await Promise.all(
+            batch.map((ev) => withTimeout(provider.getTransactionReceipt(ev.txHash), CONFIG.rpcTimeoutMs, "receipt"))
+          );
 
-        lastEvents.forEach((ev, idx) => {
-          const receipt = receipts[idx];
-          const gasUsed = receipt ? receipt.gasUsed : 0n;
-          const gasPrice = receipt && receipt.gasPrice ? receipt.gasPrice : 0n;
-          const feeWei = receipt && receipt.fee ? receipt.fee : (gasUsed * gasPrice);
+          batch.forEach((ev, idx) => {
+            const receipt = receipts[idx];
+            const gasUsed = receipt ? receipt.gasUsed : 0n;
+            const gasPrice = receipt && receipt.gasPrice ? receipt.gasPrice : 0n;
+            const feeWei = receipt && receipt.fee ? receipt.fee : (gasUsed * gasPrice);
 
-          rows.push([
-            ev.name,
-            ev.uid || "",
-            ev.userUid || "",
-            ev.blockNumber,
-            `"${formatTime(ev.timestamp)}"`,
-            receipt && receipt.status === 1 ? "Success" : "Reverted",
-            gasUsed.toString(),
-            ethers.formatUnits(gasPrice, "gwei"),
-            ethers.formatEther(feeWei),
-            ev.txHash
-          ]);
-        });
+            rows.push([
+              ev.name,
+              ev.uid || "",
+              ev.userUid || "",
+              ev.blockNumber,
+              `"${formatTime(ev.timestamp)}"`,
+              receipt && receipt.status === 1 ? "Success" : "Reverted",
+              gasUsed.toString(),
+              ethers.formatUnits(gasPrice, "gwei"),
+              ethers.formatEther(feeWei),
+              ev.txHash
+            ]);
+          });
+
+          if (i + 3 < allEvents.length) await sleep(200);
+        }
 
         const csvContent = rows.map((row) => row.join(",")).join("\n");
         const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
@@ -705,7 +867,10 @@
       }
     }
 
-    loadDashboard();
+    // Boot: show cached events immediately if available, then sync new blocks
+    loadCache();
+    if (allEvents.length > 0) renderAudit(allEvents);
+    loadDashboard(false);
     startTimer();
   </script>
 </body>
