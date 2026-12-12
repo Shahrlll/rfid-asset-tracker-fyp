@@ -325,17 +325,24 @@
     </div>
   </div>
 
-  <script>
+ <script>
     // ==========================================
     // 1. PROJECT CONFIGURATION
     // ==========================================
     const CONFIG = {
       contractAddress: "0xdA8EaBeAb97f5d7e5faf9A29194Cc1ffdd3C20eA",
       deployBlock: 12230698,
-      rpcs: [
-        { name: "Tenderly",    url: "https://sepolia.gateway.tenderly.co",         chunkSize: 95000 },
+      // Used ONLY for cold/full history sync back to deployBlock
+      archiveRpcs: [
+        { name: "Tenderly",    url: "https://sepolia.gateway.tenderly.co", chunkSize: 90000 },
+        { name: "ethPandaOps", url: "https://rpc.sepolia.ethpandaops.io",  chunkSize: 9500  },
+        { name: "dRPC",        url: "https://sepolia.drpc.org",            chunkSize: 9500  }
+      ],
+      // Used for all 20-second incremental refreshes (recent blocks are never pruned on PublicNode)
+      liveRpcs: [
+        { name: "PublicNode",  url: "https://ethereum-sepolia-rpc.publicnode.com", chunkSize: 9500  },
         { name: "ethPandaOps", url: "https://rpc.sepolia.ethpandaops.io",          chunkSize: 9500  },
-        { name: "PublicNode",  url: "https://ethereum-sepolia-rpc.publicnode.com", chunkSize: 9500  }
+        { name: "Tenderly",    url: "https://sepolia.gateway.tenderly.co",         chunkSize: 90000 }
       ],
       explorerBaseUrl: "https://sepolia.etherscan.io",
       rpcTimeoutMs: 12000,
@@ -343,7 +350,7 @@
       locale: "en-MY"
     };
 
-    // Add friendly labels for any newly registered tags here (unknown tags still display by UID)
+    // >>> PASTE YOUR CUSTOM ASSET_NAMES AND USER_NAMES HERE <<<
     const ASSET_NAMES = {
       "5B F8 8A 8E": "MULTIMETER #01",
       "53 92 DE FD 93 00 01": "STM32-F303RE #01",
@@ -365,9 +372,7 @@
       "event AssetRegistered(string uid, uint256 timestamp)",
       "event UserRegistered(string userUid, uint256 timestamp)",
       "event AssetCheckedOut(string uid, string userUid, uint256 timestamp)",
-      "event AssetCheckedIn(string uid, string userUid, uint256 timestamp)",
-      "function assets(string) view returns (bool isRegistered, bool isCheckedOut, uint64 timestamp, string currentUserUid)",
-      "function registeredUsers(string) view returns (bool)"
+      "event AssetCheckedIn(string uid, string userUid, uint256 timestamp)"
     ];
 
     // ==========================================
@@ -377,12 +382,12 @@
     const CONTRACT_IFACE = new ethers.Interface(CONTRACT_ABI);
     const CACHE_KEY = `rfid_tracker_v2_${CONFIG.contractAddress.toLowerCase()}`;
 
-    let provider = null;
     let cachedAssets = [];
     let allEvents = [];
     let lastSyncedBlock = 0;
     let autoRefresh = true;
     let isSyncing = false;
+    let consecutiveErrors = 0;
     let refreshTimer = null;
 
     function sleep(ms) {
@@ -400,7 +405,6 @@
     function createFastProvider(url) {
       const req = new ethers.FetchRequest(url);
       req.timeout = CONFIG.rpcTimeoutMs;
-      // Disable silent infinite 429 retry loops so failover triggers immediately
       req.retryFunc = async () => false;
       return new ethers.JsonRpcProvider(req, SEPOLIA_NETWORK, {
         staticNetwork: SEPOLIA_NETWORK
@@ -428,9 +432,7 @@
           lastSyncedBlock,
           events: allEvents
         }));
-      } catch (_) {
-        // Ignore storage quota errors in private browsing
-      }
+      } catch (_) {}
     }
 
     // ==========================================
@@ -493,8 +495,64 @@
     }
 
     // ==========================================
-    // 4. TABLE RENDERERS
+    // 4. EVENT REPLAY & TABLE RENDERERS
     // ==========================================
+    function deriveStateFromEvents(events) {
+      const chronological = [...events].sort(
+        (a, b) => (a.blockNumber - b.blockNumber) || (a.logIndex - b.logIndex)
+      );
+
+      const assetMap = new Map();
+      const userSet = new Set();
+
+      for (const ev of chronological) {
+        if (ev.name === "UserRegistered" && ev.userUid) {
+          userSet.add(ev.userUid);
+        } else if (ev.name === "AssetRegistered" && ev.uid) {
+          assetMap.set(ev.uid, {
+            uid: ev.uid,
+            isRegistered: true,
+            isCheckedOut: false,
+            currentUserUid: "",
+            timestamp: ev.timestamp
+          });
+        } else if (ev.name === "AssetCheckedOut" && ev.uid) {
+          assetMap.set(ev.uid, {
+            uid: ev.uid,
+            isRegistered: true,
+            isCheckedOut: true,
+            currentUserUid: ev.userUid || "",
+            timestamp: ev.timestamp
+          });
+        } else if (ev.name === "AssetCheckedIn" && ev.uid) {
+          assetMap.set(ev.uid, {
+            uid: ev.uid,
+            isRegistered: true,
+            isCheckedOut: false,
+            currentUserUid: "",
+            timestamp: ev.timestamp
+          });
+        }
+      }
+
+      const assets = Array.from(assetMap.values()).sort((a, b) => b.timestamp - a.timestamp);
+      return { assets, userCount: userSet.size };
+    }
+
+    function renderAllFromEvents() {
+      const { assets, userCount } = deriveStateFromEvents(allEvents);
+      cachedAssets = assets;
+
+      const outCount = cachedAssets.filter((asset) => asset.isCheckedOut).length;
+      document.getElementById("kpiTotal").textContent = cachedAssets.length;
+      document.getElementById("kpiOut").textContent = outCount;
+      document.getElementById("kpiAvail").textContent = cachedAssets.length - outCount;
+      document.getElementById("kpiUsers").textContent = userCount;
+
+      renderAssets();
+      renderAudit(allEvents);
+    }
+
     function renderAssets() {
       const query = document.getElementById("searchInput").value.trim().toLowerCase();
       const tbody = document.getElementById("assetTableBody");
@@ -597,28 +655,22 @@
           }
 
           parsedItems.push(item);
-        } catch (_) {
-          // Ignore non-matching logs
-        }
+        } catch (_) {}
       }
       return parsedItems;
     }
 
     function mergeEvents(existing, incoming) {
       const byKey = new Map();
-      for (const ev of existing) {
-        byKey.set(`${ev.txHash}:${ev.logIndex}`, ev);
-      }
-      for (const ev of incoming) {
-        byKey.set(`${ev.txHash}:${ev.logIndex}`, ev);
-      }
+      for (const ev of existing) byKey.set(`${ev.txHash}:${ev.logIndex}`, ev);
+      for (const ev of incoming) byKey.set(`${ev.txHash}:${ev.logIndex}`, ev);
       return Array.from(byKey.values()).sort(
         (a, b) => (b.blockNumber - a.blockNumber) || (b.logIndex - a.logIndex)
       );
     }
 
     // ==========================================
-    // 5. INCREMENTAL BLOCKCHAIN SYNC & CSV EXPORT
+    // 5. SPLIT-ROUTING INCREMENTAL SYNC & CSV EXPORT
     // ==========================================
     async function loadDashboard(forceFull = false) {
       if (isSyncing) return;
@@ -635,26 +687,27 @@
       if (forceFull) {
         allEvents = [];
         lastSyncedBlock = 0;
+        consecutiveErrors = 0;
         try { localStorage.removeItem(CACHE_KEY); } catch (_) {}
       }
 
       isSyncing = true;
       linkEl.textContent = CONFIG.contractAddress;
       linkEl.href = `${CONFIG.explorerBaseUrl}/address/${CONFIG.contractAddress}`;
-      showError("");
 
-      const startBlock = lastSyncedBlock > 0 ? lastSyncedBlock + 1 : CONFIG.deployBlock;
+      const isIncremental = lastSyncedBlock > 0 && !forceFull;
+      const startBlock = isIncremental ? lastSyncedBlock + 1 : CONFIG.deployBlock;
+      const rpcPool = isIncremental ? CONFIG.liveRpcs : CONFIG.archiveRpcs;
 
       try {
-        let activeProvider = null;
         let activeRpcName = "";
         let latestBlock = 0;
-        let newlyFetchedLogs = [];
+        let newlyFetchedLogs = null;
         const errors = [];
 
-        for (const rpc of CONFIG.rpcs) {
+        for (const rpc of rpcPool) {
           try {
-            statusEl.textContent = `Connecting ${rpc.name}...`;
+            statusEl.textContent = `Syncing ${rpc.name}...`;
             const candidate = createFastProvider(rpc.url);
             const head = await withTimeout(candidate.getBlockNumber(), CONFIG.rpcTimeoutMs, `${rpc.name} getBlockNumber`);
 
@@ -666,7 +719,9 @@
               for (let from = startBlock; from <= head; from += rpc.chunkSize) {
                 chunkIdx++;
                 const to = Math.min(from + rpc.chunkSize - 1, head);
-                statusEl.textContent = `Syncing ${rpc.name} (${chunkIdx}/${totalChunks})...`;
+                if (totalChunks > 1) {
+                  statusEl.textContent = `Syncing ${rpc.name} (${chunkIdx}/${totalChunks})...`;
+                }
 
                 const chunk = await withTimeout(
                   candidate.getLogs({
@@ -679,11 +734,10 @@
                 );
 
                 fetched.push(...chunk);
-                if (chunkIdx < totalChunks) await sleep(250);
+                if (chunkIdx < totalChunks) await sleep(600);
               }
             }
 
-            activeProvider = candidate;
             activeRpcName = rpc.name;
             latestBlock = head;
             newlyFetchedLogs = fetched;
@@ -695,120 +749,37 @@
           }
         }
 
-        if (!activeProvider) {
-          throw new Error(`All Sepolia RPC endpoints failed — ${errors.join(" | ")}`);
+        if (newlyFetchedLogs === null) {
+          throw new Error(`All Sepolia RPCs failed — ${errors.join(" | ")}`);
         }
-
-        provider = activeProvider;
 
         const newParsed = parseRawLogs(newlyFetchedLogs);
         allEvents = mergeEvents(allEvents, newParsed);
         lastSyncedBlock = latestBlock;
+        consecutiveErrors = 0;
         saveCache();
 
-        // Collect all unique asset and user UIDs across the full event history
-        const assetUids = new Set();
-        const userUids = new Set();
-        for (const ev of allEvents) {
-          if (ev.uid) assetUids.add(ev.uid);
-          if (ev.name === "UserRegistered" && ev.userUid) userUids.add(ev.userUid);
-        }
-
-        // Read live V2 state for each registered asset in small batches of 5
-        const contract = new ethers.Contract(CONFIG.contractAddress, CONTRACT_ABI, provider);
-        const uidList = Array.from(assetUids);
-        const assetStates = [];
-
-        for (let i = 0; i < uidList.length; i += 5) {
-          const batch = uidList.slice(i, i + 5);
-          const results = await Promise.all(
-            batch.map(async (uid) => {
-              const data = await withTimeout(contract.assets(uid), CONFIG.rpcTimeoutMs, `assets(${uid})`);
-              return {
-                uid,
-                isCheckedOut: data.isCheckedOut,
-                currentUserUid: data.isCheckedOut ? data.currentUserUid : "",
-                timestamp: Number(data.timestamp),
-                isRegistered: data.isRegistered
-              };
-            })
-          );
-          assetStates.push(...results);
-        }
-
-        // Only query live contract.assets(uid) on initial load, Full Resync, or when new events arrive
-     if (cachedAssets.length === 0 || newParsed.length > 0 || forceFull) {
-       const uidList = Array.from(assetUids);
-       const stateUrls = [
-         "https://ethereum-sepolia-rpc.publicnode.com",
-         "https://rpc.sepolia.ethpandaops.io",
-         "https://sepolia.gateway.tenderly.co"
-       ];
-
-       let assetStates = null;
-       let stateErr = null;
-
-       for (const url of stateUrls) {
-         try {
-           const stateProvider = createFastProvider(url);
-           const contract = new ethers.Contract(CONFIG.contractAddress, CONTRACT_ABI, stateProvider);
-           const fetchedStates = [];
-
-           for (let i = 0; i < uidList.length; i += 2) {
-             const batch = uidList.slice(i, i + 2);
-             const results = await Promise.all(
-               batch.map(async (uid) => {
-                 const data = await withTimeout(contract.assets(uid), CONFIG.rpcTimeoutMs, `assets(${uid})`);
-                 return {
-                   uid,
-                   isCheckedOut: data.isCheckedOut,
-                   currentUserUid: data.isCheckedOut ? data.currentUserUid : "",
-                   timestamp: Number(data.timestamp),
-                   isRegistered: data.isRegistered
-                 };
-               })
-             );
-             fetchedStates.push(...results);
-             if (i + 2 < uidList.length) await sleep(150);
-           }
-
-           assetStates = fetchedStates;
-           break;
-         } catch (err) {
-           console.warn(`State read failed (${url}):`, err.message || err);
-           stateErr = err;
-         }
-       }
-
-       if (!assetStates) {
-         throw stateErr || new Error("Failed to read live asset states from all RPCs.");
-       }
-
-       cachedAssets = assetStates.filter((asset) => asset.isRegistered);
-     }
-
-        const outCount = cachedAssets.filter((asset) => asset.isCheckedOut).length;
-        document.getElementById("kpiTotal").textContent = cachedAssets.length;
-        document.getElementById("kpiOut").textContent = outCount;
-        document.getElementById("kpiAvail").textContent = cachedAssets.length - outCount;
-        document.getElementById("kpiUsers").textContent = userUids.size;
-
-        renderAssets();
-        renderAudit(allEvents);
+        showError("");
+        renderAllFromEvents();
 
         const nowStr = new Date().toLocaleTimeString(CONFIG.locale);
         statusEl.textContent = `Synced (${activeRpcName}) • ${nowStr}`;
       } catch (err) {
         console.error(err);
-        showError("Failed to sync Sepolia: " + (err.message || err));
-        statusEl.textContent = "RPC Error";
+        consecutiveErrors++;
+        if (allEvents.length > 0 && consecutiveErrors < 2 && !forceFull) {
+          statusEl.textContent = "RPC busy • retrying...";
+        } else {
+          showError("Failed to sync Sepolia: " + (err.message || err));
+          statusEl.textContent = "RPC Error";
+        }
       } finally {
         isSyncing = false;
       }
     }
 
     async function exportBenchmarkCSV() {
-      if (!allEvents.length || !provider) {
+      if (!allEvents.length) {
         alert("Wait for the dashboard to sync events first.");
         return;
       }
@@ -819,12 +790,24 @@
       ];
 
       try {
-        for (let i = 0; i < allEvents.length; i += 3) {
-          const batch = allEvents.slice(i, i + 3);
-          statusEl.textContent = `Exporting receipts ${Math.min(i + 3, allEvents.length)}/${allEvents.length}...`;
+        // Use an archive RPC with polite pacing to avoid 429 during bulk receipt lookup
+        let receiptProvider = null;
+        for (const rpc of CONFIG.archiveRpcs) {
+          try {
+            const candidate = createFastProvider(rpc.url);
+            await withTimeout(candidate.getBlockNumber(), CONFIG.rpcTimeoutMs, rpc.name);
+            receiptProvider = candidate;
+            break;
+          } catch (_) {}
+        }
+        if (!receiptProvider) throw new Error("No archive RPC available for CSV export.");
+
+        for (let i = 0; i < allEvents.length; i += 2) {
+          const batch = allEvents.slice(i, i + 2);
+          statusEl.textContent = `Exporting receipts ${Math.min(i + 2, allEvents.length)}/${allEvents.length}...`;
 
           const receipts = await Promise.all(
-            batch.map((ev) => withTimeout(provider.getTransactionReceipt(ev.txHash), CONFIG.rpcTimeoutMs, "receipt"))
+            batch.map((ev) => withTimeout(receiptProvider.getTransactionReceipt(ev.txHash), CONFIG.rpcTimeoutMs, "receipt"))
           );
 
           batch.forEach((ev, idx) => {
@@ -847,7 +830,7 @@
             ]);
           });
 
-          if (i + 3 < allEvents.length) await sleep(200);
+          if (i + 2 < allEvents.length) await sleep(400);
         }
 
         const csvContent = rows.map((row) => row.join(",")).join("\n");
@@ -867,9 +850,9 @@
       }
     }
 
-    // Boot: show cached events immediately if available, then sync new blocks
+    // Boot: render cached inventory immediately, then sync only new blocks via PublicNode
     loadCache();
-    if (allEvents.length > 0) renderAudit(allEvents);
+    if (allEvents.length > 0) renderAllFromEvents();
     loadDashboard(false);
     startTimer();
   </script>
